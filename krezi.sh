@@ -280,6 +280,22 @@ sh_single_quote() {
   escaped="$(printf '%s' "$value" | sed "s/'/'\\\\''/g")"
   printf "'%s'" "$escaped"
 }
+supervisor_is_running() {
+  local pid_out
+  pid_out="$("$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" pid 2>/dev/null || true)"
+  [[ "$pid_out" =~ ^[0-9]+$ ]]
+}
+show_supervisor_miner_logs() {
+  local lines="${1:-40}"
+  if [[ -s "${SUPERVISOR_STATE_DIR}/seine.log" ]]; then
+    printf -- '--- %s (last %s lines) ---\n' "${SUPERVISOR_STATE_DIR}/seine.log" "$lines" >&2
+    tail -n "$lines" "${SUPERVISOR_STATE_DIR}/seine.log" >&2 2>/dev/null || true
+  fi
+  if [[ -s "${SUPERVISOR_STATE_DIR}/seine-error.log" ]]; then
+    printf -- '--- %s (last %s lines) ---\n' "${SUPERVISOR_STATE_DIR}/seine-error.log" "$lines" >&2
+    tail -n "$lines" "${SUPERVISOR_STATE_DIR}/seine-error.log" >&2 2>/dev/null || true
+  fi
+}
 
 install_supervisor_boot_hook() {
   local marker='# bnt-seine-autostart'
@@ -287,7 +303,7 @@ install_supervisor_boot_hook() {
   local rc_line rc_tmp line inserted
   local user_unit_dir user_unit_name user_unit_file user_unit_tmp
 
-  boot_cmd="$(sh_single_quote "$SUPERVISORCTL_BIN") -c $(sh_single_quote "$SUPERVISOR_CONFIG") status >/dev/null 2>&1 || $(sh_single_quote "$SUPERVISORD_BIN") -c $(sh_single_quote "$SUPERVISOR_CONFIG")"
+  boot_cmd="$(sh_single_quote "$SUPERVISORCTL_BIN") -c $(sh_single_quote "$SUPERVISOR_CONFIG") pid 2>/dev/null | grep -Eq '^[0-9]+$' || $(sh_single_quote "$SUPERVISORD_BIN") -c $(sh_single_quote "$SUPERVISOR_CONFIG")"
 
   # 1. Preferred: idempotent @reboot crontab entry.
   if command -v crontab >/dev/null 2>&1; then
@@ -424,7 +440,8 @@ ensure_supervisor() {
 }
 
 install_supervisor_service() {
-  local script_path ready status_output old_cksum='' new_cksum='' config_changed=0 was_running=0
+  local script_path ready status_output update_output='' start_output='' start_rc=0
+  local old_cksum='' new_cksum='' config_changed=0 was_running=0
   if ! ensure_supervisor; then
     log 'Supervisor is unavailable and automatic installation did not succeed.'
     return 1
@@ -484,7 +501,7 @@ EOF_SUPERVISOR
   # strip ANSI output, not "test configuration", so do not use -t here.
 
   # Reuse this private Supervisor instance if it is already running.
-  if "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" status >/dev/null 2>&1; then
+  if supervisor_is_running; then
     was_running=1
   else
     if [[ -f "$SUPERVISOR_PIDFILE" ]]; then
@@ -506,7 +523,7 @@ EOF_SUPERVISOR
 
   ready=0
   for ((attempt=0; attempt<50; attempt++)); do
-    if "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" status >/dev/null 2>&1; then
+    if supervisor_is_running; then
       ready=1
       break
     fi
@@ -518,37 +535,60 @@ EOF_SUPERVISOR
     return 1
   fi
 
-  if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" reread; then
-    log 'Supervisor could not reread its configuration.'
-    return 1
-  fi
-  if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" update; then
-    log 'Supervisor could not apply its configuration.'
-    return 1
+  if (( was_running == 1 )); then
+    if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" reread; then
+      log 'Supervisor could not reread its configuration.'
+      return 1
+    fi
+    if ! update_output="$("$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" update 2>&1)"; then
+      [[ -n "$update_output" ]] && printf '%s\n' "$update_output" >&2
+      log 'Supervisor could not apply its configuration.'
+      return 1
+    fi
+    [[ -n "$update_output" ]] && printf '%s\n' "$update_output"
+  else
+    # Fresh supervisord boot already loaded this config with autostart=true;
+    # give its event loop a moment to transition seine-miner out of STOPPED.
+    for ((attempt=0; attempt<10; attempt++)); do
+      status_output="$("$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" status seine-miner 2>/dev/null || true)"
+      [[ "$status_output" != *STOPPED* ]] && break
+      sleep 0.1
+    done
   fi
 
   status_output="$("$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" status seine-miner 2>/dev/null || true)"
   if [[ "$status_output" == *RUNNING* || "$status_output" == *STARTING* ]]; then
-    if (( was_running == 1 && config_changed == 1 )); then
+    if (( was_running == 1 && config_changed == 1 )) \
+        && [[ "$update_output" != *'seine-miner: updated process group'* && "$update_output" != *'seine-miner: added process group'* ]]; then
       log 'Supervisor configuration changed; restarting seine-miner.'
       if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" restart seine-miner; then
         log 'Supervisor could not restart Seine. Recent program output:'
-        "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" tail seine-miner 50 >&2 2>/dev/null || true
+        show_supervisor_miner_logs 50
         return 1
       fi
     else
-      log 'Seine is already managed by Supervisor.'
+      log 'Seine is managed by Supervisor.'
     fi
+  elif [[ "$status_output" == *BACKOFF* ]]; then
+    log 'Seine is in BACKOFF (Supervisor is retrying after an early exit). Recent output:'
+    show_supervisor_miner_logs 40
   else
-    if ! "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" start seine-miner; then
+    start_rc=0
+    start_output="$("$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" start seine-miner 2>&1)" || start_rc=$?
+    if [[ "$start_output" == *'ERROR (already started)'* ]]; then
+      log 'Seine is already starting/running under Supervisor.'
+    elif (( start_rc != 0 )) || [[ "$start_output" == *'ERROR ('* ]]; then
+      [[ -n "$start_output" ]] && printf '%s\n' "$start_output" >&2
       log 'Supervisor could not start Seine. Recent program output:'
-      "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" tail seine-miner 50 >&2 2>/dev/null || true
+      show_supervisor_miner_logs 50
       return 1
+    else
+      [[ -n "$start_output" ]] && printf '%s\n' "$start_output"
     fi
   fi
   log 'Supervisor is managing Seine and will restart it after unexpected exits.'
   log "Status: ${SUPERVISORCTL_BIN} -c '${SUPERVISOR_CONFIG}' status"
-  log "Logs:   ${SUPERVISOR_STATE_DIR}/seine.log"
+  log "Logs:   ${SUPERVISOR_STATE_DIR}/seine.log (stderr: ${SUPERVISOR_STATE_DIR}/seine-error.log)"
   if ! install_supervisor_boot_hook; then
     log 'Note: No boot hook (crontab, /etc/rc.local, systemd --user) could be installed; Supervisor itself must be started again by the container/host after a full reboot.'
   fi
